@@ -1,21 +1,37 @@
 ﻿# SSH 密钥初始化脚本 (PowerShell版本)
-# 功能：生成SSH密钥对，上传公钥到远程服务器，配置current_key文件
-# 修复：保留字冲突、icacls报错、编码稳定
+# 功能：生成SSH密钥对，收紧NTFS私钥ACL，上传公钥到远程服务器，配置current_key文件
 
 # 设置 UTF-8 编码（无 BOM 输出）
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
-$env:LANG = "zh_CN.UTF-8"
 
 $MY_ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
 $MY_ROOT = [System.IO.Path]::GetFullPath($MY_ROOT)
 Set-Location $MY_ROOT
 
-# 日志函数 - 使用 PowerShell 原生颜色
+# 日志函数 - 信息走 stdout，错误走 stderr
 function log_info { param([string]$msg) Write-Host "[INFO] $msg" -ForegroundColor Green }
 function log_warn { param([string]$msg) Write-Host "[WARN] $msg" -ForegroundColor Yellow }
-function log_error { param([string]$msg) Write-Host "[ERROR] $msg" -ForegroundColor Red }
+function log_error { param([string]$msg) [Console]::Error.WriteLine("[ERROR] $msg") }
+
+# 使用当前用户 SID 收紧 NTFS ACL（跨区域/含空格用户名安全）
+function Protect-NtfsAcl {
+    param(
+        [string]$TargetPath,
+        [switch]$IsDirectory
+    )
+    if (-not (Get-Command icacls -ErrorAction SilentlyContinue)) {
+        log_warn "未找到 icacls，无法自动收紧 NTFS 权限: $TargetPath"
+        return
+    }
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $grantArg = if ($IsDirectory) { "*${currentSid}:(OI)(CI)(F)" } else { "*${currentSid}:(F)" }
+    & icacls $TargetPath /inheritance:r /grant:r $grantArg 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        log_warn "icacls 设置权限失败，请手动限制访问权限: $TargetPath"
+    }
+}
 
 # 校验用户输入，防止空白字符、引号或 shell 元字符注入
 function Assert-SafeInput {
@@ -76,13 +92,13 @@ function generate_ssh_key {
         exit 1
     }
 
-    # ===================== 修复1：删除报错的icacls命令 =====================
+    # 收紧私钥文件的 NTFS ACL：移除继承并仅授予当前用户 SID 完全控制
+    Protect-NtfsAcl -TargetPath $key_path
     log_info "密钥生成成功"
     Write-Host "================================================="
 }
 
 # 上传公钥到远程服务器
-# ===================== 修复2：把保留字 $host 改为 $remote_host =====================
 function upload_public_key {
     param([string]$user, [string]$remote_host, [string]$pub_key_path)
 
@@ -115,6 +131,7 @@ function generate_set_agent_script {
 
     $fullPath = [System.IO.Path]::GetFullPath($key_path)
     [System.IO.File]::WriteAllText($currentKeyFile, $fullPath, [System.Text.UTF8Encoding]::new($false))
+    Protect-NtfsAcl -TargetPath $currentKeyFile
 
     Write-Host "================================================="
 }
@@ -192,13 +209,13 @@ function main {
     if (-not (Test-Path $keys_dir)) {
         New-Item -ItemType Directory -Path $keys_dir | Out-Null
     }
+    Protect-NtfsAcl -TargetPath $keys_dir -IsDirectory
 
     $key_name = "${host_alias}_id_ed25519"
     $key_path = Join-Path $keys_dir $key_name
     $pub_key_path = "$key_path.pub"
     $key_comment = "$ssh_user@$server_host ($host_alias)"
 
-    # 执行配置（参数对应修改后的函数）
     generate_ssh_key $key_path $key_comment
     upload_public_key $ssh_user $server_host $pub_key_path
     generate_set_agent_script $key_path
@@ -214,5 +231,4 @@ function main {
     log_info "2. 定期轮换密钥以提高安全性"
 }
 
-# 启动主函数
 main

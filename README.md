@@ -6,10 +6,10 @@
 
 ## 功能特性
 
-- **一键生成 SSH 密钥对** - 支持 ed25519 算法、密码保护检测与严格文件权限（私钥 `0600` / 公钥 `0644`）
-- **输入校验与安全上传** - 校验主机名、用户名与别名，防止 shell 注入；Linux/macOS 使用 `ssh-copy-id`，Windows 通过 stdin 管道安全写入 `authorized_keys`
+- **一键生成 SSH 密钥对** - 支持 ed25519 算法、密码保护检测与严格文件权限（Linux/macOS 私钥 `0600` / 公钥 `0644`；Windows 通过当前用户 SID `icacls` 收紧 NTFS ACL）
+- **输入校验与安全上传** - 校验主机名、用户名与别名，防止 shell 注入；Linux/macOS 使用 `ssh-copy-id`，Windows 通过 stdin 管道安全写入 `authorized_keys`（可选写入 `~/.ssh/config` 别名）
 - **Agent 自动管理** - 自动检测或启动 `ssh-agent` 并按指纹去重加载密钥
-- **非破坏性会话清理** - 仅关闭由本工具临时启动的 `ssh-agent`；若复用现有 Agent 或 Windows 全局 `ssh-agent` 服务，退出时仅卸载本次加载的密钥（`ssh-add -d`），不干扰其他会话
+- **非破坏性会话清理** - 仅关闭由本工具临时启动的 `ssh-agent`，或仅卸载本次新加载的密钥（绝不卸载已预加载的用户密钥），并链式保留交互式 Shell 原有的 `EXIT` trap 与干净命名空间（内部变量统一 `_SAM_` 前缀）
 - **跨平台支持** - POSIX/macOS 兼容 Bash 脚本 + Windows PowerShell（无 BOM 写入配置）
 
 ## 快速开始
@@ -50,8 +50,8 @@ ssh 用户名@服务器地址
 
 ### 3. 退出清理
 
-- **Linux / macOS**：若由 `setup.sh` 启动了临时 `ssh-agent`，退出终端时会自动执行 `eval "$(ssh-agent -k)"` 关闭；若复用了已有的 `ssh-agent`，退出时仅执行 `ssh-add -d` 卸载本次加载的密钥。
-- **Windows (PowerShell)**：退出会话时自动执行 `ssh-add -d` 卸载本次加载的密钥，不会停止或禁用系统的 `ssh-agent` 服务。
+- **Linux / macOS**：若由 `setup.sh` 启动了临时 `ssh-agent`，退出终端时会自动执行 `eval "$(ssh-agent -k)"` 关闭；若复用了已有的 `ssh-agent`，仅当本次实际通过 `ssh-add` 加载了该密钥时才执行 `ssh-add -d` 卸载（预加载的密钥会被完整保留），且原有 `EXIT` trap 会按顺序继续执行。
+- **Windows (PowerShell)**：仅当本次会话新加载了该密钥时，退出时执行 `ssh-add -d` 卸载，不会卸载预加载密钥，也不会停止或禁用系统的 `ssh-agent` 服务。
 
 ## 项目结构
 
