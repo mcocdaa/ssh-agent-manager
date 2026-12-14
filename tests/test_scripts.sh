@@ -53,12 +53,17 @@ test_missing_current_key() {
     setup_sandbox "$sandbox"
 
     local rc=0
-    local out
-    out="$(bash -c 'rc=0; source "$1/setup.sh" || rc=$?; echo "TRAPS=$(trap -p EXIT)"; exit "$rc"' _ "$sandbox" 2>&1)" || rc=$?
-    if [[ $rc -ne 0 ]] && [[ "$out" == *"未找到密钥配置文件"* ]] && [[ "$out" == *"TRAPS="* ]] && [[ "$out" != *"cleanup"* ]]; then
-        pass "missing current_key fails cleanly without registering EXIT trap"
+    local out_f="$sandbox/out"
+    local err_f="$sandbox/err"
+    # shellcheck disable=SC2016
+    bash -c 'rc=0; source "$1/setup.sh" || rc=$?; echo "TRAPS=$(trap -p EXIT)"; exit "$rc"' _ "$sandbox" >"$out_f" 2>"$err_f" || rc=$?
+    local out err
+    out="$(cat "$out_f")"
+    err="$(cat "$err_f")"
+    if [[ $rc -ne 0 ]] && [[ "$err" == *"未找到密钥配置文件"* ]] && [[ "$out" == *"TRAPS="* ]] && [[ "$out" != *"_sam_cleanup"* ]]; then
+        pass "missing current_key fails cleanly to stderr without registering EXIT trap"
     else
-        fail "missing current_key handling unexpected (rc=$rc, out=$out)"
+        fail "missing current_key handling unexpected (rc=$rc, out=$out, err=$err)"
     fi
 }
 
@@ -106,11 +111,11 @@ EOF
     # shellcheck disable=SC2016
     out="$(cd /tmp && env -u SSH_AUTH_SOCK -u SSH_AGENT_PID \
         PATH="$sandbox/bin:$PATH" MOCK_LOG="$log_file" MOCK_NEW_SOCK="$sock_path" \
-        bash -c 'source "$1/setup.sh"; echo "MY_ROOT=$MY_ROOT AGENT_STARTED=$AGENT_STARTED"' _ "$sandbox")"
+        bash -c 'source "$1/setup.sh"; echo "ROOT=$_SAM_ROOT STARTED=$_SAM_AGENT_STARTED ADDED=$_SAM_KEY_ADDED_BY_US"' _ "$sandbox")"
 
     local expected_root
     expected_root="$(cd "$sandbox" && pwd -P)"
-    if [[ "$out" == *"MY_ROOT=$expected_root AGENT_STARTED=true"* ]] \
+    if [[ "$out" == *"ROOT=$expected_root STARTED=true ADDED=true"* ]] \
         && grep -Fxq "ssh-agent -s" "$log_file" \
         && grep -Fxq "ssh-add $key_file" "$log_file" \
         && grep -Fxq "ssh-agent -k" "$log_file"; then
@@ -153,15 +158,16 @@ EOF
     chmod +x "$sandbox/bin/ssh-agent" "$sandbox/bin/ssh-keygen" "$sandbox/bin/ssh-add"
 
     local out
+    # shellcheck disable=SC2016
     out="$(PATH="$sandbox/bin:$PATH" MOCK_LOG="$log_file" \
         SSH_AUTH_SOCK="$sock_path" SSH_AGENT_PID="99999" \
-        bash -c 'source "$1/setup.sh"; echo "AGENT_STARTED=$AGENT_STARTED"' _ "$sandbox")"
+        bash -c 'source "$1/setup.sh"; echo "STARTED=$_SAM_AGENT_STARTED ADDED=$_SAM_KEY_ADDED_BY_US"' _ "$sandbox")"
 
-    if [[ "$out" == *"AGENT_STARTED=false"* ]] \
+    if [[ "$out" == *"STARTED=false ADDED=true"* ]] \
         && ! grep -q "ssh-agent" "$log_file" \
         && grep -Fxq "ssh-add $key_file" "$log_file" \
         && grep -Fxq "ssh-add -d $key_file" "$log_file"; then
-        pass "existing agent preserved (AGENT_STARTED=false, ssh-add -d used, no ssh-agent -k)"
+        pass "existing agent preserved (_SAM_AGENT_STARTED=false, ssh-add -d used, no ssh-agent -k)"
     else
         fail "existing agent cleanup failed (out=$out, log=$(cat "$log_file" 2>/dev/null || true))"
     fi
@@ -287,11 +293,166 @@ EOF
     fi
 }
 
+# 6. 验证预加载密钥退出后不被卸载，且既有 EXIT trap 链式执行不丢失（含 set -e 与二次 source）
+test_preloaded_key_survives_and_exit_trap_chains() {
+    local sandbox="$TMP_DIR/preloaded_and_trap"
+    setup_sandbox "$sandbox"
+
+    local key_file="$sandbox/.ssh_keys/preloaded_id_ed25519"
+    printf 'dummy-key\n' > "$key_file"
+    printf '%s\n' "$key_file" > "$sandbox/.ssh_keys/current_key"
+
+    local sock_path="$sandbox/preloaded.sock"
+    create_unix_socket "$sock_path"
+
+    local log_file="$sandbox/mock.log"
+    cat > "$sandbox/bin/ssh-keygen" <<'EOF'
+#!/bin/bash
+echo "256 SHA256:PreloadedUserKeyFP comment (ED25519)"
+EOF
+    cat > "$sandbox/bin/ssh-add" <<'EOF'
+#!/bin/bash
+echo "ssh-add $*" >> "$MOCK_LOG"
+if [[ "${1:-}" == "-l" ]]; then
+    echo "256 SHA256:PreloadedUserKeyFP comment (ED25519)"
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/bin/ssh-keygen" "$sandbox/bin/ssh-add"
+
+    local out
+    # shellcheck disable=SC2016
+    out="$(PATH="$sandbox/bin:$PATH" MOCK_LOG="$log_file" SSH_AUTH_SOCK="$sock_path" \
+        bash -c 'trap "echo USER_PRELOAD_TRAP_RAN" EXIT; source "$1/setup.sh"; echo "ADDED=$_SAM_KEY_ADDED_BY_US"' _ "$sandbox")"
+
+    if [[ "$out" == *"ADDED=false"* ]] \
+        && [[ "$out" == *"USER_PRELOAD_TRAP_RAN"* ]] \
+        && ! grep -Fxq "ssh-add $key_file" "$log_file" \
+        && ! grep -Fxq "ssh-add -d $key_file" "$log_file"; then
+        pass "pre-loaded key survives shell exit and existing EXIT trap runs untouched"
+    else
+        fail "pre-loaded key preservation failed (out=$out, log=$(cat "$log_file" 2>/dev/null || true))"
+    fi
+
+    # 已有 agent 未加载该密钥 + 已有 EXIT trap + set -euo pipefail + 二次 source + 非零退出码 7
+    rm -f "$log_file"
+    cat > "$sandbox/bin/ssh-add" <<'EOF'
+#!/bin/bash
+echo "ssh-add $*" >> "$MOCK_LOG"
+if [[ "${1:-}" == "-l" ]]; then
+    if [[ -f "$MOCK_ADDED_FLAG" ]]; then
+        echo "256 SHA256:PreloadedUserKeyFP comment (ED25519)"
+    else
+        echo "256 SHA256:DifferentKey other (ED25519)"
+    fi
+    exit 0
+elif [[ "${1:-}" != "-d" ]]; then
+    touch "$MOCK_ADDED_FLAG"
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/bin/ssh-add"
+
+    local rc2=0
+    local out2
+    # shellcheck disable=SC2016
+    out2="$(PATH="$sandbox/bin:$PATH" MOCK_LOG="$log_file" MOCK_ADDED_FLAG="$sandbox/added.flag" SSH_AUTH_SOCK="$sock_path" \
+        bash -c 'set -euo pipefail; user_cleanup() { echo "CHAINED_TRAP_EC=$?"; }; trap user_cleanup EXIT; source "$1/setup.sh"; source "$1/setup.sh"; exit 7' _ "$sandbox")" || rc2=$?
+
+    if [[ $rc2 -eq 7 ]] \
+        && [[ "$out2" == *"CHAINED_TRAP_EC=7"* ]] \
+        && grep -Fxq "ssh-add $key_file" "$log_file" \
+        && grep -Fxq "ssh-add -d $key_file" "$log_file"; then
+        pass "existing EXIT trap chains cleanly under set -e with exit code preserved and safe re-sourcing"
+    else
+        fail "EXIT trap chaining failed (rc=$rc2, out=$out2, log=$(cat "$log_file" 2>/dev/null || true))"
+    fi
+}
+
+# 7. 验证交互式 shell 命名空间清洁且错误输出走 stderr
+test_namespace_hygiene_and_stderr_errors() {
+    local sandbox="$TMP_DIR/ns_hygiene"
+    setup_sandbox "$sandbox"
+
+    local key_file="$sandbox/.ssh_keys/ns_id_ed25519"
+    printf 'dummy-key\n' > "$key_file"
+    printf '%s\n' "$key_file" > "$sandbox/.ssh_keys/current_key"
+
+    local sock_path="$sandbox/ns.sock"
+    create_unix_socket "$sock_path"
+
+    cat > "$sandbox/bin/ssh-keygen" <<'EOF'
+#!/bin/bash
+echo "256 SHA256:NsKeyFP comment (ED25519)"
+EOF
+    cat > "$sandbox/bin/ssh-add" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == "-l" ]]; then
+    echo "256 SHA256:NsKeyFP comment (ED25519)"
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/bin/ssh-keygen" "$sandbox/bin/ssh-add"
+
+    local leaks
+    # shellcheck disable=SC2016
+    leaks="$(PATH="$sandbox/bin:$PATH" SSH_AUTH_SOCK="$sock_path" bash -c '
+        source "$1/setup.sh" >/dev/null
+        for v in MY_ROOT RED GREEN YELLOW NC SCRIPT_DIR CURRENT_KEY_FILE KEY_PATH AGENT_STARTED TARGET_FINGERPRINT ADDED_FINGERPRINTS; do
+            if [[ -n "${!v+x}" ]]; then echo "VAR:$v"; fi
+        done
+        for fn in log_info log_warn log_error cleanup; do
+            if declare -F "$fn" >/dev/null 2>&1; then echo "FN:$fn"; fi
+        done
+    ' _ "$sandbox")"
+
+    if [[ -z "$leaks" ]]; then
+        pass "sourcing setup.sh does not pollute generic shell variables or functions"
+    else
+        fail "namespace pollution detected: $leaks"
+    fi
+
+    # 验证 init.sh 错误输出走 stderr
+    local init_err="$sandbox/init.err"
+    local init_out="$sandbox/init.out"
+    cat > "$sandbox/bin/ssh-copy-id" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+    chmod +x "$sandbox/bin/ssh-copy-id"
+    if printf 'bad host\nuser\nalias\n' | PATH="$sandbox/bin:$PATH" bash "$sandbox/init.sh" >"$init_out" 2>"$init_err"; then
+        fail "init.sh accepted bad host"
+    elif grep -Fq "包含不安全字符" "$init_err" && ! grep -Fq "包含不安全字符" "$init_out"; then
+        pass "init.sh writes error messages to stderr"
+    else
+        fail "init.sh error stream check failed (out=$(cat "$init_out"), err=$(cat "$init_err"))"
+    fi
+}
+
+# 8. 验证 Windows PowerShell 脚本 ACL、预加载保护及清洁度
+test_windows_ps1_hygiene() {
+    # shellcheck disable=SC2016
+    if grep -Fq 'icacls $TargetPath /inheritance:r /grant:r $grantArg' "$REPO_ROOT/init.ps1" \
+        && grep -Fq 'WindowsIdentity]::GetCurrent().User.Value' "$REPO_ROOT/init.ps1" \
+        && grep -Fq '_SAM_KEY_ADDED_BY_US' "$REPO_ROOT/setup.ps1" \
+        && grep -Fq '_SAM_KEY_ADDED_BY_US' "$REPO_ROOT/tool/ssh-agent.ps1" \
+        && ! grep -Fq '$env:LANG' "$REPO_ROOT/init.ps1" "$REPO_ROOT/setup.ps1" "$REPO_ROOT/tool/ssh-agent.ps1" \
+        && ! grep -Eq '修复1|修复2|终极修复' "$REPO_ROOT/init.ps1" "$REPO_ROOT/tool/ssh-agent.ps1"; then
+        pass "PowerShell scripts enforce SID-based icacls ACLs, track key ownership, and avoid LANG/patch-comment residue"
+    else
+        fail "PowerShell hygiene/ACL check failed"
+    fi
+}
+
 test_missing_current_key
 test_fresh_agent_and_posix_resolution
 test_existing_agent_non_destructive_cleanup
 test_fingerprint_matching_safety
 test_init_validation_and_permissions
+test_preloaded_key_survives_and_exit_trap_chains
+test_namespace_hygiene_and_stderr_errors
+test_windows_ps1_hygiene
 
 echo ""
 echo "Summary: $PASS passed, $FAIL failed"

@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 MY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 cd "$MY_ROOT" || exit 1
 
@@ -11,7 +12,7 @@ NC='\033[0m'
 # 日志函数
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
+log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
 
 # 检查必要命令是否存在
 check_dependency() {
